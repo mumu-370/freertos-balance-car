@@ -1,0 +1,26 @@
+# Keil 编译输出
+Objects/
+Listings/
+*.uvguix.*
+*.scvd
+*.dep
+*.axf
+*.hex
+*.map
+*.htm
+*.lnp
+*.o
+*.d
+*.crf
+*.iex
+*.sct
+
+# Keil 用户窗口设置（含本机路径）
+*.uvoptx
+
+# 备份文件
+*.bak
+
+# 系统文件
+Thumbs.db
+desktop.ini
