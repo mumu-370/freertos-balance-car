@@ -1,9 +1,13 @@
 #include "stm32f10x.h"                  // Device header
 #include <stdio.h>
 #include <stdarg.h>
+#include "FreeRTOS.h"                   // 必须先于 queue.h
+#include "queue.h"                      // FreeRTOS 队列 API
+
+extern QueueHandle_t BlueQueue;         // 蓝牙指令队列，定义在 main.c
 
 char BlueSerial_RxPacket[100];		//定义接收数据包数组，数据包格式"[MSG]"
-uint8_t BlueSerial_RxFlag;			//定义蓝牙串口接收的标志位变量
+uint8_t BlueSerial_RxFlag;			//队列版后不再使用，保留变量兼容头文件声明
 
 /**
   * 函    数：蓝牙串口初始化
@@ -41,15 +45,14 @@ void BlueSerial_Init(void)
 	/*中断输出配置*/
 	USART_ITConfig(USART2, USART_IT_RXNE, ENABLE);			//开启串口接收数据的中断
 	
-	/*NVIC中断分组*/
-	NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);			//配置NVIC为分组2
+	/*NVIC中断分组：由 main 统一设为 Group_4，这里不再覆盖*/
 	
 	/*NVIC配置*/
 	NVIC_InitTypeDef NVIC_InitStructure;					//定义结构体变量
 	NVIC_InitStructure.NVIC_IRQChannel = USART2_IRQn;       //选择配置NVIC的USART2线
 	NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;         //指定NVIC线路使能
-	NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;		//指定NVIC线路的抢占优先级为1;
-	NVIC_InitStructure.NVIC_IRQChannelSubPriority = 1;      //指定NVIC线路的响应优先级为1
+	NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 6;		//抢占优先级 6：数值 ≥5 才允许在中断里调 FromISR API
+	NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0;      //Group_4 下没有响应位，必须填 0
 	NVIC_Init(&NVIC_InitStructure);                         //将结构体变量交给NVIC_Init，配置NVIC外设
 	
 	/*USART使能*/
@@ -163,7 +166,7 @@ void USART2_IRQHandler(void)
 		/*当前状态为0，接收数据包包头*/
 		if (RxState == 0)
 		{
-			if (RxData == '[' && BlueSerial_RxFlag == 0)		//如果数据确实是包头，并且上一个数据包已处理完毕
+			if (RxData == '[')		//收到包头就开始收：队列本身有缓冲，不用再等上一帧处理完
 			{
 				RxState = 1;			//置下一个状态
 				pRxPacket = 0;			//数据包的位置归零
@@ -174,9 +177,11 @@ void USART2_IRQHandler(void)
 		{
 			if (RxData == ']')			//如果收到包尾
 			{
+				BaseType_t woken = pdFALSE;
 				RxState = 0;			//状态归0
 				BlueSerial_RxPacket[pRxPacket] = '\0';			//将收到的字符数据包添加一个字符串结束标志
-				BlueSerial_RxFlag = 1;	//接收数据包标志位置1，成功接收一个数据包
+				xQueueSendFromISR(BlueQueue, BlueSerial_RxPacket, &woken);	//整包拷进队列，队列满则丢弃本帧
+				portYIELD_FROM_ISR(woken);	//若唤醒了 CommTask，中断返回后立刻切过去
 			}
 			else						//接收到了正常的数据
 			{

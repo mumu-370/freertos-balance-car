@@ -33,9 +33,9 @@
 #define configUSE_MALLOC_FAILED_HOOK             1
 #define configUSE_DAEMON_TASK_STARTUP_HOOK       0
 
-#define configGENERATE_RUN_TIME_STATS            0
-#define configUSE_TRACE_FACILITY                 0
-#define configUSE_STATS_FORMATTING_FUNCTIONS     0
+#define configGENERATE_RUN_TIME_STATS            1
+#define configUSE_TRACE_FACILITY                 1
+#define configUSE_STATS_FORMATTING_FUNCTIONS     1
 
 #define configUSE_TIMERS                         1
 #define configTIMER_TASK_PRIORITY                (configMAX_PRIORITIES - 1)
@@ -67,5 +67,11 @@
 #define vPortSVCHandler                          SVC_Handler
 #define xPortPendSVHandler                       PendSV_Handler
 #define xPortSysTickHandler                      SysTick_Handler
+
+/* 运行时间统计时基：TIM1 10kHz，函数实现在 main.c */
+#include <stdint.h>
+extern uint32_t RunTime_GetCounter(void);
+#define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS()
+#define portGET_RUN_TIME_COUNTER_VALUE()         RunTime_GetCounter()
 
 #endif

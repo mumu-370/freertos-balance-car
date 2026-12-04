@@ -10,6 +10,7 @@
 #include "Key.h"      /* Key_Init、Key_Tick、Key_GetNum 的声明 */
 #include "Encoder.h"  /* Encoder_Init、Encoder_Get 的声明 */
 #include "semphr.h"   /* 互斥量：SemaphoreHandle_t、xSemaphoreCreateMutex */
+#include "queue.h"    /* 队列：QueueHandle_t、xQueueCreate、xQueueReceive */
 #include "OLED.h"     /* OLED_Init、OLED_ShowString 等 */
 #include "BlueSerial.h"   /* BlueSerial_Init、BlueSerial_RxFlag、BlueSerial_RxPacket */
 #include <string.h>       /* strtok、strcmp */
@@ -30,6 +31,7 @@ float DifPWM;                  /* 转向环输出，左右轮的反向差速 */
 PID_t TurnPID;                 /* 转向环实例 */
 float LeftPWM, RightPWM;       /* 左右轮最终 PWM */
 SemaphoreHandle_t IICMutex;    /* 保护 PB10/PB11 软件 IIC 的互斥量 */
+QueueHandle_t BlueQueue;       /* 蓝牙指令队列：中断收包 → 任务解析 */
 volatile float JitAvgMs;       /* 最近 100 个控制周期的平均间隔（ms） */
 volatile float JitMinMs;       /* 最小间隔（ms） */
 volatile float JitMaxMs;       /* 最大间隔（ms） */
@@ -45,6 +47,53 @@ void DWT_Init(void)
 	DEMCR_REG |= (1UL << 24);   /* TRCENA = bit24，允许访问 DWT */
 	DWT_CYCCNT_REG = 0;         /* 计数清零 */
 	DWT_CTRL_REG |= 1UL;        /* CYCCNTENA = bit0，启动周期计数（72MHz） */
+}
+
+/* ================= 运行时间统计时基：TIM1 10kHz ================= */
+volatile uint32_t RunTime_High = 0;   /* TIM1 每次溢出 +65536，把 16 位扩成 32 位 */
+
+/* 配 TIM1 为 10kHz 自由计数：CPU 占用率统计的时基 */
+void RunTime_Init(void)
+{
+	TIM_TimeBaseInitTypeDef t;
+	NVIC_InitTypeDef n;
+	
+	RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM1, ENABLE);
+	TIM_InternalClockConfig(TIM1);
+	
+	t.TIM_ClockDivision = TIM_CKD_DIV1;
+	t.TIM_CounterMode = TIM_CounterMode_Up;
+	t.TIM_Period = 65535;                /* 16 位满量程，溢出次数最少 */
+	t.TIM_Prescaler = 7200 - 1;          /* 72MHz / 7200 = 10kHz，即 0.1ms 一个计数 */
+	t.TIM_RepetitionCounter = 0;         /* 高级定时器必须显式清 0 */
+	TIM_TimeBaseInit(TIM1, &t);
+	
+	TIM_ClearFlag(TIM1, TIM_FLAG_Update);
+	TIM_ITConfig(TIM1, TIM_IT_Update, ENABLE);
+	
+	n.NVIC_IRQChannel = TIM1_UP_IRQn;
+	n.NVIC_IRQChannelPreemptionPriority = 15;   /* 最低优先级，绝不抢控制任务 */
+	n.NVIC_IRQChannelSubPriority = 0;
+	n.NVIC_IRQChannelCmd = ENABLE;
+	NVIC_Init(&n);
+	
+	TIM_Cmd(TIM1, ENABLE);
+}
+
+/* TIM1 溢出中断：6.55 秒一次，累加高位，32 位总计能撑 119 小时 */
+void TIM1_UP_IRQHandler(void)
+{
+	if (TIM_GetITStatus(TIM1, TIM_IT_Update) == SET)
+	{
+		TIM_ClearITPendingBit(TIM1, TIM_IT_Update);
+		RunTime_High += 65536;
+	}
+}
+
+/* 给 FreeRTOS 读的总计数值：高位累计 + 当前计数 */
+uint32_t RunTime_GetCounter(void)
+{
+	return RunTime_High + TIM_GetCounter(TIM1);
 }
 
 /* 读一次 MPU6050 并更新全局 Angle（互补滤波），每 10ms 调用一次 */
@@ -178,6 +227,9 @@ void disp_Task(void *a)
 	TickType_t LastWake = xTaskGetTickCount();   /* 50ms 周期锚点 */
 	uint8_t Sec = 0;                             /* 50ms 计数，满 8 = 400ms */
 	uint8_t Page = 0;                            /* 当前刷新的页 0~7 */
+	static TaskStatus_t TaskSt[10];              /* 任务快照数组：放静态区，不占 DispTask 的栈 */
+	uint8_t Cnt5s = 0;                           /* 50ms 计数，100 次 = 5 秒 */
+	UBaseType_t TaskNum, i;                      /* 实际任务数、循环变量 */
 	
 	while (1)
 	{
@@ -215,6 +267,23 @@ void disp_Task(void *a)
 		Page++;                                    /* 页号轮转 0→7→0 */
 		if (Page >= 8) {Page = 0;}
 		
+		Cnt5s++;
+		if (Cnt5s >= 100)                             /* 每 5 秒打一次栈水位 + CPU 占用率 */
+		{
+			uint32_t TotalRun;                        /* 系统累计运行时间（10kHz 计数） */
+			Cnt5s = 0;
+			TaskNum = uxTaskGetSystemState(TaskSt, 10, &TotalRun);   /* 取回所有任务快照 */
+			for (i = 0; i < TaskNum; i++)            /* 栈水位：历史最低剩余栈，单位 word */
+			{
+				Serial_Printf("STK %s %u\r\n", TaskSt[i].pcTaskName, TaskSt[i].usStackHighWaterMark);
+			}
+			for (i = 0; i < TaskNum; i++)            /* CPU 占用：任务运行计数 / 总计数 */
+			{
+				Serial_Printf("CPU %s %u%%\r\n", TaskSt[i].pcTaskName,
+					TaskSt[i].ulRunTimeCounter / (TotalRun / 100));   /* 先除后乘，32 位不溢出 */
+			}
+		}
+		
 		Serial_Printf("A:%+.1f T:%+.1f S:%+.2f D:%+.0f\r\n", Angle, AnglePID.Target, AveSpeed, DifPWM);   /* 400ms 数据行 */
 		Sec++;
 		if (Sec >= 8)   /* 每 400ms 打印一次抖动统计 */
@@ -227,23 +296,33 @@ void disp_Task(void *a)
 	}
 }
 
-/* CommTask，每 20ms 检查一次蓝牙数据，解析调参/遥控指令 */
+/* CommTask，阻塞等蓝牙指令队列，收到就解析；没命令时挂起，不占 CPU */
 void comm_Task(void *a)
 {
 	(void)a;
-	TickType_t LastWake = xTaskGetTickCount();   /* 20ms 周期锚点 */
-	char *Tag, *Name, *Value;                    /* strtok 的三段：类别、参数名、值 */
+	char Packet[100];                        /* 队列取出的整包副本：strtok 会改内容，所以必须可写 */
+	char *Tag, *Name, *Value;                /* strtok 的三段：类别、参数名、值 */
+	char *S1, *S2, *S3, *S4;                 /* 摇杆四个轴，先接住指针再判空 */
 	
 	while (1)
 	{
-		if (BlueSerial_RxFlag == 1)              /* 收到一帧完整命令 */
+		if (xQueueReceive(BlueQueue, Packet, portMAX_DELAY) == pdTRUE)   /* 没命令就挂起等队列 */
 		{
-			Tag = strtok(BlueSerial_RxPacket, ",");   /* 第一段：slider 或 joystick */
-			
-			if (strcmp(Tag, "slider") == 0)           /* 滑块调参 */
+			Serial_Printf("RX:%s\r\n", Packet);  /* 调试回显：能打出来说明中断+队列都通了 */
+			Tag = strtok(Packet, ",");           /* 第一段：slider 或 joystick */
+			if (Tag == NULL)                     /* 空包防崩 */
 			{
-				Name = strtok(NULL, ",");              /* 第二段：参数名 */
-				Value = strtok(NULL, ",");             /* 第三段：数值 */
+				continue;
+			}
+			
+			if (strcmp(Tag, "slider") == 0)      /* 滑块调参 */
+			{
+				Name = strtok(NULL, ",");        /* 第二段：参数名 */
+				Value = strtok(NULL, ",");       /* 第三段：数值 */
+				if (Name == NULL || Value == NULL)
+				{
+					continue;
+				}
 				
 				if (strcmp(Name, "AngleKp") == 0) {AnglePID.Kp = atof(Value);}
 				else if (strcmp(Name, "AngleKi") == 0) {AnglePID.Ki = atof(Value);}
@@ -255,23 +334,23 @@ void comm_Task(void *a)
 				else if (strcmp(Name, "TurnKi") == 0) {TurnPID.Ki = atof(Value);}
 				else if (strcmp(Name, "TurnKd") == 0) {TurnPID.Kd = atof(Value);}
 			}
-			else if (strcmp(Tag, "joystick") == 0)    /* 摇杆遥控 */
+			else if (strcmp(Tag, "joystick") == 0)   /* 摇杆遥控 */
 			{
-				int8_t LH = atoi(strtok(NULL, ","));   /* 左摇杆水平，暂不用 */
-				int8_t LV = atoi(strtok(NULL, ","));   /* 左摇杆垂直：前后 */
-				int8_t RH = atoi(strtok(NULL, ","));   /* 右摇杆水平：转向 */
-				int8_t RV = atoi(strtok(NULL, ","));   /* 右摇杆垂直，暂不用 */
-				(void)LH;
-				(void)RV;
+				S1 = strtok(NULL, ",");          /* 左摇杆水平，暂不用 */
+				S2 = strtok(NULL, ",");          /* 左摇杆垂直：前后 */
+				S3 = strtok(NULL, ",");          /* 右摇杆水平：转向 */
+				S4 = strtok(NULL, ",");          /* 右摇杆垂直，暂不用 */
+				if (S1 == NULL || S2 == NULL || S3 == NULL || S4 == NULL)
+				{
+					continue;
+				}
 				
-				SpeedPID.Target = LV / 25.0;           /* ±100 映射到 ±4 转/秒 */
-				TurnPID.Target  = RH / 25.0;           /* ±100 映射到 ±4 差速目标 */
+				SpeedPID.Target = atoi(S2) / 25.0;   /* ±100 映射到 ±4 转/秒 */
+				TurnPID.Target  = atoi(S3) / 25.0;   /* ±100 映射到 ±4 差速目标 */
+				(void)S1;
+				(void)S4;
 			}
-			
-			BlueSerial_RxFlag = 0;                     /* 处理完清标志，准备下一帧 */
 		}
-		
-		vTaskDelayUntil(&LastWake, pdMS_TO_TICKS(20));   /* 严格 20ms */
 	}
 }
 
@@ -309,7 +388,16 @@ void key_Task(void *a)
 int main(void)
 {
 	NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
-	LED_Init();
+	LED_Init();       /* 先初始化 LED，后面队列创建失败的报警灯才好用 */
+	IICMutex = xSemaphoreCreateMutex();   /* 创建互斥量，必须在任何任务用它之前 */
+	BlueQueue = xQueueCreate(3, 100);     /* 队列必须在 BlueSerial_Init 之前：中断一开就可能入队 */
+	if (BlueQueue == NULL)                /* 堆不够会返回 NULL，停在这里亮灯报警 */
+	{
+		LED_ON();
+		while (1)
+		{
+		}
+	}
 	Serial_Init();
 	MPU6050_Init();   /* 必须在调度器之前：内部 Delay_ms 会改 SysTick，调度器起来后 SysTick 归 FreeRTOS */
 	Motor_Init();     /* 初始化 PB12~PB15 方向脚 + TIM2 两路 PWM；漏了这句轮子不会动 */
@@ -317,8 +405,8 @@ int main(void)
 	Encoder_Init();   /* TIM3=左轮、TIM4=右轮编码器接口 */
 	OLED_Init();      /* IIC 上电稳定有延时，必须在调度器之前 */
 	BlueSerial_Init();   /* USART2 PA2/PA3，9600，中断接收 */
-	IICMutex = xSemaphoreCreateMutex();   /* 创建互斥量，必须在任何任务用它之前 */
 	DWT_Init();       /* 调度器之前启动周期计数器 */
+	RunTime_Init();   /* 运行时间统计时基：TIM1 10kHz，CPU 占用率要用 */
 	AnglePID.Kp = 3;          /* 比例：3 */
 	AnglePID.Ki = 0.1;        /* 积分：0.1，启动时 PID_Init 已清积分，不会再打爆 */
 	AnglePID.Kd = 3;          /* 微分：3 */
