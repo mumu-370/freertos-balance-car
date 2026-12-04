@@ -3,6 +3,10 @@
 基于 STM32F103 的两轮自平衡车，把裸机版三环串级 PID 移植到 FreeRTOS。
 硬件驱动沿用江协科技平衡车教程的标准库实现，本项目的主要内容是 RTOS 侧的任务划分、调度策略、同步机制与实时性验证。
 
+## 演示
+
+[▶ 点击观看实车演示视频](demo/balance-car-demo.mp4)
+
 ## 功能
 
 - 六任务架构：LED / Control / Speed / Key / Display / Comm
